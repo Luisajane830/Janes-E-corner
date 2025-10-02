@@ -1,0 +1,717 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Online English Class Booking</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Custom styles for aesthetic appeal and responsiveness */
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7fafc;
+        }
+        .container-card {
+            background-color: white;
+            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
+        }
+        .nav-link:hover {
+            color: #4f46e5;
+            transform: scale(1.05);
+        }
+        .button-primary {
+            transition: all 0.2s;
+        }
+        .button-primary:hover {
+            transform: translateY(-1px);
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -2px rgba(0, 0, 0, 0.06);
+        }
+        /* Custom scrollbar for schedule list */
+        .schedule-list::-webkit-scrollbar {
+            width: 6px;
+        }
+        .schedule-list::-webkit-scrollbar-thumb {
+            background-color: #a5b4fc;
+            border-radius: 3px;
+        }
+    </style>
+    <!-- Load Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, collection, query, addDoc, onSnapshot, serverTimestamp, updateDoc, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // --- 1. GLOBAL VARIABLES AND FIREBASE INITIALIZATION ---
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const __initial_auth_token = typeof window.__initial_auth_token !== 'undefined' ? window.__initial_auth_token : undefined;
+
+        let app, db, auth, userId = null;
+        let isAuthReady = false;
+
+        // =======================================================
+        // --- IMPORTANT: TUTOR CONFIGURATION (CUSTOMIZE THESE) ---
+        // =======================================================
+        const HOURLY_RATE = 55.00; // <--- SET YOUR HOURLY RATE HERE (e.g., 55.00)
+        const CURRENCY = "USD";    // <--- SET YOUR CURRENCY HERE (e.g., "PHP", "USD")
+        
+        // CUSTOMIZABLE TIME SLOTS (Add or remove times in HH:MM format)
+        const TIME_SLOTS = ["08:00", "09:00", "10:00", "11:00", "13:00", "15:00", "16:00", "18:00"]; 
+        
+        // SECRET KEY TO ENABLE HOST MANAGEMENT VIEW
+        const HOST_SECRET_KEY = "your-host-admin-password"; //083002 <--- ***SET YOUR SECRET KEY HERE***
+        
+        const ENGLISH_LEVELS = ["Beginner", "Intermediate", "Advanced", "Business English"];
+        const PAYMENT_METHODS = ["Credit/Debit Card", "Bank Transfer (BDO)"];
+        const ZOOM_LINK = "https://zoom.us/j/your-personal-meeting-id-here"; 
+        
+        // This is the link users are redirected to if they choose 'Credit/Debit Card'
+        const CREDIT_CARD_PAYMENT_URL = "https://your-secure-payment-processor.com/checkout?item=EnglishClass&amount=" + HOURLY_RATE; 
+
+        // BDO Bank Transfer Details to be emailed/displayed to user
+        const BDO_DETAILS = {
+            accountName: "Jane C. Doe",
+            accountNumber: "001234567890",
+            email: "jane.doe.tutor@email.com"
+        };
+        // =======================================================
+
+        // Initialize and authenticate Firebase
+        if (firebaseConfig) {
+            app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+
+            // Function to handle authentication logic
+            async function authenticate() {
+                try {
+                    if (__initial_auth_token) {
+                        await signInWithCustomToken(auth, __initial_auth_token);
+                    } else {
+                        await signInAnonymously(auth);
+                    }
+                } catch (error) {
+                    console.error("Firebase authentication error:", error);
+                    try {
+                        await signInAnonymously(auth);
+                    } catch (anonError) {
+                        console.error("Anonymous sign-in failed:", anonError);
+                    }
+                }
+            }
+
+            // Authentication state listener
+            onAuthStateChanged(auth, (user) => {
+                if (user) {
+                    userId = user.uid;
+                    document.getElementById('user-id-display').textContent = userId;
+                } else {
+                    userId = crypto.randomUUID(); 
+                    document.getElementById('user-id-display').textContent = 'Guest (Sign-in Failed)';
+                }
+                isAuthReady = true;
+                renderContent('home');
+                setupRealtimeListeners();
+            });
+
+            authenticate();
+        } else {
+            console.error("Firebase config is missing.");
+            userId = 'no-db-available';
+            isAuthReady = true;
+            renderContent('home');
+        }
+
+        // --- 2. STATE MANAGEMENT AND UI RENDERING ---
+
+        let currentPage = 'home';
+        let appointments = [];
+        let selectedDate = new Date().toISOString().substring(0, 10);
+        let selectedTime = null;
+        let selectedLevel = null;
+        let studentName = ''; 
+        let studentEmail = ''; 
+        let selectedPaymentMethod = null; 
+        let isHostLoggedIn = false; // NEW HOST STATE
+        
+        // Navigation function
+        window.navigate = function(page) {
+            currentPage = page;
+            renderContent(page);
+        }
+
+        function renderContent(page) {
+            const contentDiv = document.getElementById('app-content');
+            let html = '';
+
+            // Update active navigation link
+            document.querySelectorAll('.nav-link').forEach(link => {
+                if (link.dataset.page === page) {
+                    link.classList.add('font-bold', 'text-indigo-600');
+                    link.classList.remove('text-gray-600');
+                } else {
+                    link.classList.remove('font-bold', 'text-indigo-600');
+                    link.classList.add('text-gray-600');
+                }
+            });
+
+
+            if (page === 'home') {
+                html = renderHomePage();
+            } else if (page === 'profile') {
+                html = renderProfilePage();
+            } else if (page === 'booking') {
+                html = renderBookingPage();
+            }
+
+            contentDiv.innerHTML = html;
+
+            // Re-attach event listeners after rendering the booking page
+            if (page === 'booking' && db && isAuthReady) {
+                const dateInput = document.getElementById('booking-date');
+                const levelSelect = document.getElementById('english-level');
+                const paymentSelect = document.getElementById('payment-method');
+                const nameInput = document.getElementById('student-name');
+                const emailInput = document.getElementById('student-email');
+                
+                // Restore state and attach listeners for date
+                if (dateInput) {
+                    dateInput.value = selectedDate;
+                    dateInput.addEventListener('change', (e) => {
+                        selectedDate = e.target.value;
+                        renderContent('booking'); // Re-render to update slot availability
+                    });
+                }
+                if (levelSelect && selectedLevel) { levelSelect.value = selectedLevel; }
+                if (paymentSelect && selectedPaymentMethod) { paymentSelect.value = selectedPaymentMethod; }
+                if (nameInput) { nameInput.value = studentName; }
+                if (emailInput) { emailInput.value = studentEmail; }
+
+                updateTimeSlots();
+            }
+        }
+
+        function renderHomePage() {
+            return `
+                <div class="space-y-8 p-6 md:p-10">
+                    <header class="text-center">
+                        <h1 class="text-5xl font-extrabold text-indigo-700 mb-3">Learn English with a Certified Teacher</h1>
+                        <p class="text-xl text-gray-600">Your personalized journey to fluency starts here. **Hourly Rate: ${CURRENCY} ${HOURLY_RATE.toFixed(2)}**</p>
+                    </header>
+
+                    <!-- Teacher Info Card -->
+                    <div class="container-card p-6 md:p-8 rounded-xl shadow-lg border border-indigo-100">
+                        <h2 class="text-3xl font-semibold text-indigo-600 mb-4 flex items-center">
+                            <svg class="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"></path></svg>
+                            About Your Tutor
+                        </h2>
+                        <div class="md:flex items-start space-y-4 md:space-y-0 md:space-x-6">
+                            <img src="https://placehold.co/150x150/818cf8/ffffff?text=Teacher+Photo" alt="Teacher Profile" class="rounded-full w-32 h-32 object-cover mx-auto md:mx-0 border-4 border-indigo-200">
+                            <div class="text-gray-700">
+                                <p class="mb-2">Hello! I'm Jane Doe, and I have over 10 years of experience helping students around the world master English. I hold a TEFL certification and a Master's degree in Education.</p>
+                                <p class="mb-2">My classes focus on **conversational fluency**, **business English**, and **IELTS/TOEFL preparation**. Whether you are a beginner or looking to perfect your accent, I tailor every lesson to your personal goals and learning style.</p>
+                                <ul class="list-disc list-inside ml-4 text-sm text-gray-500">
+                                    <li>Specialties: Business English, Test Prep, Conversation</li>
+                                    <li>Availability: Check the **Book Class** page for the current customizable schedule.</li>
+                                </ul>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Call to Action -->
+                    <div class="text-center pt-4">
+                        <button onclick="navigate('booking')" class="button-primary bg-green-500 hover:bg-green-600 text-white font-semibold py-3 px-8 rounded-full shadow-md text-lg">
+                            Book Class (${CURRENCY} ${HOURLY_RATE.toFixed(2)})
+                        </button>
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderProfilePage() {
+            const userType = auth.currentUser?.isAnonymous ? "Anonymous Guest" : "Authenticated User";
+            const currentBookings = appointments
+                .filter(a => a.studentId === userId)
+                .sort((a, b) => new Date(a.dateTime) - new Date(b.dateTime));
+            
+            const hostBookings = appointments.sort((a, b) => new Date(a.dateTime) - new Date(b.dateTime));
+
+            return `
+                <div class="space-y-8 p-6 md:p-10">
+                    <header>
+                        <h1 class="text-4xl font-extrabold text-indigo-700">Your Account & Bookings</h1>
+                        <p class="text-md text-gray-500 mt-2">Manage your scheduled lessons here, or log in as the host to manage all appointments.</p>
+                    </header>
+
+                    <!-- Host Login/Status -->
+                    <div class="container-card p-6 rounded-xl shadow-lg border ${isHostLoggedIn ? 'border-green-500 bg-green-50' : 'border-gray-100'}">
+                        <h2 class="text-2xl font-semibold ${isHostLoggedIn ? 'text-green-700' : 'text-gray-700'} mb-3">
+                            ${isHostLoggedIn ? 'Host Management Mode' : 'Host Login'}
+                        </h2>
+                        ${isHostLoggedIn ? `
+                            <p class="text-sm text-green-700 font-medium">You are logged in as the Host. You can now see and manage all bookings below.</p>
+                            <button onclick="window.logoutHost()" class="mt-3 bg-red-500 hover:bg-red-600 text-white font-semibold py-2 px-4 rounded-lg text-sm">
+                                Logout Host
+                            </button>
+                        ` : `
+                            <p class="text-sm text-gray-600 mb-3">Enter the Host Secret Key to view and manage all bookings (payment confirmation, etc.).</p>
+                            <div class="flex space-x-2">
+                                <input type="password" id="host-secret-input" placeholder="Secret Key" 
+                                    class="flex-grow p-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">
+                                <button onclick="window.loginAsHost()" class="bg-indigo-500 hover:bg-indigo-600 text-white font-semibold py-2 px-4 rounded-lg transition duration-150">
+                                    Login
+                                </button>
+                            </div>
+                            <p id="host-login-message" class="mt-2 text-sm font-medium"></p>
+                        `}
+                    </div>
+
+                    <!-- BDO Details Card (Only show if there are BDO pending payments or if host is logged in) -->
+                    ${currentBookings.filter(app => app.paymentMethod === 'Bank Transfer (BDO)').length > 0 || isHostLoggedIn ? `
+                        <div class="container-card p-6 rounded-xl shadow-lg border border-yellow-300 bg-yellow-50">
+                            <h2 class="text-2xl font-semibold text-yellow-700 mb-3 flex items-center">
+                                <svg class="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z"></path></svg>
+                                BDO Bank Transfer Details
+                            </h2>
+                            <p class="text-sm text-gray-700">Please complete your **${CURRENCY} ${HOURLY_RATE.toFixed(2)}** payment for your booked classes using the details below. Once paid, notify the tutor via email.</p>
+                            <ul class="mt-3 text-sm font-medium text-gray-800 space-y-1">
+                                <li>**Account Name:** ${BDO_DETAILS.accountName}</li>
+                                <li>**Account Number:** ${BDO_DETAILS.accountNumber}</li>
+                                <li>**Notification Email:** <a href="mailto:${BDO_DETAILS.email}" class="text-indigo-600 hover:underline">${BDO_DETAILS.email}</a></li>
+                            </ul>
+                        </div>
+                    ` : ''}
+
+                    <!-- Current Bookings / Host Management List -->
+                    <div class="container-card p-6 rounded-xl shadow-lg border border-indigo-100">
+                        <h2 class="text-2xl font-semibold text-indigo-600 mb-4">${isHostLoggedIn ? 'Host View: All Upcoming Classes' : 'Your Upcoming Classes'} (${isHostLoggedIn ? hostBookings.length : currentBookings.length})</h2>
+                        <div id="profile-bookings-list">
+                            ${(isHostLoggedIn ? hostBookings : currentBookings).length === 0 ? 
+                                `<p class="text-gray-500 italic">No upcoming classes found.</p>` :
+                                `<div class="space-y-3">
+                                    ${(isHostLoggedIn ? hostBookings : currentBookings).map(app => {
+                                        const date = new Date(app.dateTime);
+                                        const isMine = app.studentId === userId;
+                                        const isPending = app.status === 'pending_payment';
+                                        
+                                        let statusColor = isPending ? 'text-yellow-700' : 'text-green-700';
+                                        let statusBg = isPending ? 'bg-yellow-100 border-yellow-300' : 'bg-green-100 border-green-300';
+                                        
+                                        // Only show full info in host mode or if it's the user's booking
+                                        const details = isHostLoggedIn || isMine ? `
+                                            <p class="text-sm text-gray-600">Name: ${app.name || 'N/A'} | Email: ${app.email || 'N/A'}</p>
+                                            <a href="${ZOOM_LINK}" target="_blank" class="text-blue-600 hover:text-blue-800 underline text-sm font-semibold mt-1 inline-block flex items-center">
+                                                <svg class="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z"></path></svg>
+                                                Join Class
+                                            </a>
+                                        ` : '';
+                                        
+                                        return `
+                                            <div class="flex justify-between items-start p-4 ${statusBg} rounded-lg shadow-sm">
+                                                <div class="font-medium text-gray-700 flex-grow">
+                                                    <p class="text-lg font-bold">${date.toLocaleDateString()} at ${date.toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})} (UTC)</p>
+                                                    <p class="text-sm ${statusColor} mb-1">Status: ${isPending ? 'Payment Pending' : 'Paid/Confirmed'}</p>
+                                                    <p class="text-sm text-indigo-500">Level: ${app.level || 'Unspecified'} | Paid via: ${app.paymentMethod || 'Unspecified'}</p>
+                                                    ${details}
+                                                </div>
+                                                <div class="flex flex-col space-y-2">
+                                                    ${isHostLoggedIn && isPending ? `
+                                                        <button onclick="window.confirmPayment('${app.id}')" class="bg-green-600 hover:bg-green-700 text-white text-xs font-semibold py-2 px-3 rounded-lg transition duration-150 shadow-md">
+                                                            Mark Paid
+                                                        </button>
+                                                    ` : ''}
+                                                    <button onclick="deleteAppointment('${app.id}')" class="text-red-500 hover:text-red-700 text-xs font-semibold p-2 rounded-lg transition duration-150 border border-red-300 bg-white">
+                                                        Cancel
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        `;
+                                    }).join('')}
+                                </div>`
+                            }
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+
+        function renderBookingPage() {
+            if (!isAuthReady) {
+                return '<div class="text-center p-10"><p class="text-xl text-indigo-500">Loading user data...</p></div>';
+            }
+
+            const today = new Date().toISOString().substring(0, 10);
+
+            return `
+                <div class="space-y-8 p-6 md:p-10">
+                    <header>
+                        <h1 class="text-4xl font-extrabold text-indigo-700">Book Your English Class</h1>
+                        <p class="text-md text-gray-500 mt-2">Rate: **${CURRENCY} ${HOURLY_RATE.toFixed(2)}** per class. Complete the steps below to secure your lesson.</p>
+                    </header>
+
+                    <div class="md:grid md:grid-cols-2 gap-8">
+                        <!-- Booking Form -->
+                        <div class="container-card p-6 rounded-xl shadow-lg border border-indigo-100 order-2 md:order-1">
+                            
+                            <h2 class="text-2xl font-semibold text-indigo-600 mb-4">1. Your Contact Info</h2>
+                            <input type="text" id="student-name" placeholder="Full Name" value="${studentName}" required
+                                class="w-full p-3 mb-4 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500"
+                                oninput="studentName = this.value; updateBookButtonState()">
+                            <input type="email" id="student-email" placeholder="Email Address (for BDO details/confirmation)" value="${studentEmail}" required
+                                class="w-full p-3 mb-6 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500"
+                                oninput="studentEmail = this.value; updateBookButtonState()">
+                            
+                            <h2 class="text-2xl font-semibold text-indigo-600 mb-4">2. Choose Date</h2>
+                            <input type="date" id="booking-date" min="${today}" 
+                                class="w-full p-3 mb-6 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">
+                            
+                            <h2 class="text-2xl font-semibold text-indigo-600 mb-4">3. Select Time Slot (UTC)</h2>
+                            <div id="time-slots" class="grid grid-cols-3 gap-3 mb-6">
+                                <!-- Time slots will be dynamically injected here -->
+                            </div>
+
+                            <h2 class="text-2xl font-semibold text-indigo-600 mb-4">4. Select Level & Payment</h2>
+                            <label for="english-level" class="block text-sm font-medium text-gray-700 mb-1">English Level:</label>
+                            <select id="english-level" onchange="window.selectLevel(this.value)" 
+                                class="w-full p-3 mb-4 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">
+                                <option value="">-- Choose Your Level --</option>
+                                ${ENGLISH_LEVELS.map(level => `<option value="${level}">${level}</option>`).join('')}
+                            </select>
+                            
+                            <label for="payment-method" class="block text-sm font-medium text-gray-700 mb-1">Preferred Payment Method:</label>
+                            <select id="payment-method" onchange="window.selectPayment(this.value)" 
+                                class="w-full p-3 mb-6 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">
+                                <option value="">-- Choose Payment --</option>
+                                ${PAYMENT_METHODS.map(method => `<option value="${method}">${method}</option>`).join('')}
+                            </select>
+                            <p class="text-xs text-indigo-500 italic mb-4">
+                                Card payments redirect to a secure site. Bank transfer requires manual payment to BDO and confirmation.
+                            </p>
+
+
+                            <p id="booking-message" class="text-center font-medium my-4"></p>
+
+                            <button onclick="bookClass()" id="book-button" class="button-primary w-full bg-green-500 hover:bg-green-600 text-white font-semibold py-3 rounded-xl shadow-md text-lg transition duration-150" disabled>
+                                Confirm Booking & Proceed to Payment (${CURRENCY} ${HOURLY_RATE.toFixed(2)})
+                            </button>
+                        </div>
+                        
+                        <!-- Real-time Schedule View -->
+                        <div class="container-card p-6 rounded-xl shadow-lg border border-green-100 order-1 md:order-2 mb-8 md:mb-0">
+                            <h2 class="text-2xl font-semibold text-green-600 mb-4 flex items-center">
+                                <svg class="w-5 h-5 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"></path></svg>
+                                Full Teacher Schedule (Classes Reserved)
+                            </h2>
+                            <div class="h-64 overflow-y-auto schedule-list space-y-2 p-1">
+                                ${appointments.length === 0 
+                                    ? '<p class="text-gray-500 italic text-sm text-center pt-10">No classes have been booked yet.</p>' 
+                                    : appointments.map(app => {
+                                        const date = new Date(app.dateTime);
+                                        const isMine = app.studentId === userId;
+                                        const isPending = app.status === 'pending_payment';
+                                        
+                                        return `
+                                            <div class="p-3 text-sm rounded-lg ${isPending ? 'bg-yellow-100' : isMine ? 'bg-green-100' : 'bg-gray-50'} border ${isPending ? 'border-yellow-300' : 'border-gray-200'}">
+                                                <p class="font-semibold">${date.toLocaleDateString()} at ${date.toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}</p>
+                                                <p class="text-xs ${isPending ? 'text-yellow-700' : 'text-gray-500'}">Status: ${isPending ? 'PENDING' : 'CONFIRMED'} | Level: ${app.level || 'Unspecified'}</p>
+                                            </div>
+                                        `;
+                                    }).join('')
+                                }
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        // --- 3. FIREBASE / BUSINESS LOGIC ---
+
+        function setupRealtimeListeners() {
+            if (!db || !isAuthReady) return;
+
+            // Listen for all appointments across all users
+            const q = query(collection(db, `artifacts/${appId}/public/data/appointments`));
+            onSnapshot(q, (snapshot) => {
+                appointments = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                // Sort by date/time
+                appointments.sort((a, b) => new Date(a.dateTime) - new Date(b.dateTime));
+                renderContent(currentPage);
+            }, (error) => {
+                console.error("Error setting up appointment listener:", error);
+            });
+        }
+
+        // --- HOST MANAGEMENT FUNCTIONS ---
+
+        window.loginAsHost = function() {
+            const input = document.getElementById('host-secret-input');
+            const message = document.getElementById('host-login-message');
+            
+            if (input.value === HOST_SECRET_KEY) {
+                isHostLoggedIn = true;
+                message.textContent = "Login Successful!";
+                message.className = "mt-2 text-sm font-medium text-green-600";
+                renderContent('profile');
+            } else {
+                message.textContent = "Invalid Secret Key.";
+                message.className = "mt-2 text-sm font-medium text-red-600";
+                input.value = '';
+                isHostLoggedIn = false;
+            }
+        }
+
+        window.logoutHost = function() {
+            isHostLoggedIn = false;
+            renderContent('profile');
+        }
+
+        window.confirmPayment = async function(docId) {
+            if (!db || !isHostLoggedIn) {
+                console.error("Not authorized or DB not ready.");
+                return;
+            }
+
+            try {
+                const bookingDocRef = doc(db, `artifacts/${appId}/public/data/appointments`, docId);
+                await updateDoc(bookingDocRef, {
+                    status: 'paid', // Change status to paid/confirmed
+                    paymentConfirmedAt: serverTimestamp()
+                });
+                // The onSnapshot listener will automatically refresh the UI
+                console.log(`Payment confirmed for booking ID: ${docId}`);
+            } catch (e) {
+                console.error("Error confirming payment:", e);
+                // In a real app, you would show a custom error modal here.
+            }
+        }
+        
+        // Function to create time slot buttons and check availability
+        window.updateTimeSlots = function() {
+            const slotsDiv = document.getElementById('time-slots');
+            if (!slotsDiv) return;
+
+            // Slots are booked if an appointment exists for that date/time
+            const bookedSlots = appointments
+                .filter(app => app.dateTime.startsWith(selectedDate))
+                .map(app => app.dateTime.substring(11, 16)); 
+
+            slotsDiv.innerHTML = ''; 
+
+            TIME_SLOTS.forEach(time => {
+                const isBooked = bookedSlots.includes(time);
+                const isSelected = selectedTime === time;
+                const button = document.createElement('button');
+                button.textContent = time;
+                button.className = `p-3 rounded-lg font-medium transition duration-150 w-full ${
+                    isBooked 
+                        ? 'bg-red-200 text-red-700 cursor-not-allowed line-through' 
+                        : isSelected 
+                            ? 'bg-indigo-500 text-white' 
+                            : 'bg-indigo-100 text-indigo-700 hover:bg-indigo-200'
+                }`;
+                button.disabled = isBooked;
+
+                if (!isBooked) {
+                    button.onclick = () => selectTimeSlot(time, button);
+                }
+
+                slotsDiv.appendChild(button);
+            });
+
+            updateBookButtonState();
+        }
+
+        // Function to select a time slot
+        function selectTimeSlot(time, button) {
+            document.querySelectorAll('#time-slots button').forEach(btn => {
+                if (!btn.disabled) {
+                    btn.classList.remove('bg-indigo-500', 'text-white');
+                    btn.classList.add('bg-indigo-100', 'text-indigo-700');
+                }
+            });
+
+            button.classList.remove('bg-indigo-100', 'text-indigo-700');
+            button.classList.add('bg-indigo-500', 'text-white');
+            selectedTime = time;
+
+            updateBookButtonState();
+        }
+        
+        window.selectLevel = function(level) {
+            selectedLevel = level === "" ? null : level;
+            updateBookButtonState();
+        }
+
+        window.selectPayment = function(method) {
+            selectedPaymentMethod = method === "" ? null : method;
+            updateBookButtonState();
+        }
+
+        function isValidEmail(email) {
+            const re = /^(([^<>()\[\]\\.,;:\s@"]+(\.[^<>()\[\]\\.,;:\s@"]+)*)|(".+"))@((\[[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\])|(([a-zA-Z\-0-9]+\.)+[a-zA-Z]{2,}))$/;
+            return re.test(String(email).toLowerCase());
+        }
+
+        function updateBookButtonState() {
+            const button = document.getElementById('book-button');
+            const message = document.getElementById('booking-message');
+            if (!button || !message) return;
+
+            const isFormComplete = selectedTime && selectedLevel && selectedPaymentMethod && studentName.trim() !== '' && isValidEmail(studentEmail);
+            const buttonText = `Confirm Booking & Proceed to Payment (${CURRENCY} ${HOURLY_RATE.toFixed(2)})`;
+            
+            button.textContent = buttonText; 
+
+            if (isFormComplete) {
+                button.disabled = false;
+                button.classList.remove('opacity-50', 'cursor-not-allowed', 'bg-indigo-500', 'hover:bg-indigo-600');
+                button.classList.add('bg-green-500', 'hover:bg-green-600');
+                
+                let paymentAction = selectedPaymentMethod === "Credit/Debit Card" ? "Proceed to Card Payment" : "Get BDO Details";
+                message.textContent = `Ready: ${selectedDate} at ${selectedTime} (${selectedLevel}). Action: ${paymentAction}.`;
+                
+                message.classList.remove('text-red-500', 'bg-red-100');
+                message.classList.add('text-green-700', 'bg-green-100');
+            } else {
+                button.disabled = true;
+                button.classList.add('opacity-50', 'cursor-not-allowed', 'bg-indigo-500', 'hover:bg-indigo-600');
+                button.classList.remove('bg-green-500', 'hover:bg-green-600');
+                let reason = 'Please complete all steps (Time, Level, Payment, Name, Email).';
+                if (!isValidEmail(studentEmail) && studentEmail.trim() !== '') {
+                    reason = 'Please enter a valid email address.';
+                }
+                message.textContent = reason;
+                message.classList.add('text-red-500', 'bg-red-100');
+                message.classList.remove('text-green-700', 'bg-green-100');
+            }
+        }
+
+        // Function to handle the class booking
+        window.bookClass = async function() {
+            if (!db || !isAuthReady || !userId) {
+                displayMessage("Database connection not ready. Please wait.", "red");
+                return;
+            }
+
+            if (!selectedDate || !selectedTime || !selectedLevel || !selectedPaymentMethod || studentName.trim() === '' || !isValidEmail(studentEmail)) {
+                displayMessage("Please ensure all fields are correctly filled before proceeding.", "red");
+                return;
+            }
+            
+            const button = document.getElementById('book-button');
+            if(button) {
+                button.disabled = true;
+                button.textContent = "Processing...";
+            }
+
+            const dateTimeString = `${selectedDate}T${selectedTime}:00Z`;
+            const bookingRef = collection(db, `artifacts/${appId}/public/data/appointments`);
+
+            try {
+                const isBooked = appointments.some(app => app.dateTime === dateTimeString);
+                if (isBooked) {
+                    displayMessage("That slot was just booked! Please choose another one.", "red");
+                    renderContent('booking');
+                    return;
+                }
+                
+                const newBooking = {
+                    studentId: userId,
+                    name: studentName.trim(),
+                    email: studentEmail.trim(),
+                    dateTime: dateTimeString,
+                    level: selectedLevel,
+                    paymentMethod: selectedPaymentMethod,
+                    rate: HOURLY_RATE,
+                    currency: CURRENCY,
+                    createdAt: serverTimestamp(),
+                    status: 'pending_payment', // Initial status for all bookings
+                };
+
+                await addDoc(bookingRef, newBooking);
+
+                // Handle payment redirection/confirmation based on method
+                if (selectedPaymentMethod === "Credit/Debit Card") {
+                    displayMessage(`Booking saved. Redirecting to secure card payment for ${CURRENCY} ${HOURLY_RATE.toFixed(2)}...`, "blue");
+                    setTimeout(() => {
+                        window.location.href = CREDIT_CARD_PAYMENT_URL;
+                    }, 1000); 
+                } else if (selectedPaymentMethod === "Bank Transfer (BDO)") {
+                    displayMessage(`Booking saved! Check your email and profile page for BDO bank transfer details. The slot is reserved pending your transfer.`, "green");
+                    selectedTime = null; 
+                    renderContent('booking'); 
+                }
+                
+            } catch (e) {
+                console.error("Error adding document: ", e);
+                displayMessage("Error: Could not complete booking. Check console.", "red");
+                if(button) {
+                    button.disabled = false;
+                    button.textContent = `Confirm Booking & Proceed to Payment (${CURRENCY} ${HOURLY_RATE.toFixed(2)})`;
+                }
+            }
+        }
+
+        // Function to delete an appointment
+        window.deleteAppointment = async function(docId) {
+            if (!db || !isAuthReady || !docId) return;
+
+            // Note: Since this is a public collection, any user can delete any booking right now.
+            // In a real app, security rules would restrict this to the booking owner or the host.
+
+            try {
+                const bookingDocRef = doc(db, `artifacts/${appId}/public/data/appointments`, docId);
+                await deleteDoc(bookingDocRef);
+                
+                // Display simulation feedback
+                const profileBookings = document.getElementById('profile-bookings-list');
+                if (profileBookings) {
+                    profileBookings.insertAdjacentHTML('afterbegin', '<p class="text-center text-blue-700 bg-blue-100 font-medium p-3 rounded-lg">Cancellation processing... Schedule updating now.</p>');
+                    setTimeout(() => renderContent('profile'), 1500); 
+                }
+
+            } catch (e) {
+                console.error("Error deleting document: ", e);
+            }
+        }
+
+        // Simple message display helper (for error/success feedback)
+        function displayMessage(text, type) {
+            const messageEl = document.getElementById('booking-message');
+            if (messageEl) {
+                messageEl.textContent = text;
+                messageEl.className = `text-center font-medium my-4 p-2 rounded ${type === 'red' ? 'text-red-700 bg-red-100' : type === 'green' ? 'text-green-700 bg-green-100' : 'text-blue-700 bg-blue-100'}`;
+            }
+        }
+    </script>
+</head>
+<body class="min-h-screen">
+    <div id="app" class="max-w-7xl mx-auto p-4 md:p-6">
+        <!-- Navigation -->
+        <nav class="flex justify-between items-center py-4 border-b border-indigo-200">
+            <div class="text-2xl font-bold text-indigo-700">Jane's English Corner</div>
+            <div class="flex space-x-4 md:space-x-6 text-lg">
+                <a href="#" class="nav-link text-gray-600 transition duration-150" onclick="navigate('home')" data-page="home">Home</a>
+                <a href="#" class="nav-link text-gray-600 transition duration-150" onclick="navigate('booking')" data-page="booking">Book Class</a>
+                <a href="#" class="nav-link text-gray-600 transition duration-150" onclick="navigate('profile')" data-page="profile">My Profile</a>
+            </div>
+        </nav>
+
+        <!-- User ID Display (Important for collaboration) -->
+        <div class="mt-2 p-2 text-xs text-center text-gray-500 bg-gray-100 rounded-lg">
+            Your Session ID: <span id="user-id-display" class="font-mono font-semibold text-gray-700">Loading...</span> (Used to track your personal bookings)
+        </div>
+
+        <!-- Main Content Area -->
+        <main id="app-content" class="mt-8"></main>
+
+        <!-- Footer -->
+        <footer class="mt-12 pt-4 border-t border-gray-200 text-center text-sm text-gray-500">
+            &copy; ${new Date().getFullYear()} Online English Tutor. Powered by Gemini.
+        </footer>
+    </div>
+</body>
+</html>
